@@ -13,6 +13,39 @@
 
 namespace dolfinx::CUDA {
 
+/// Kernel used for same-map interpolation.
+enum class InterpolationKernel {
+  automatic, ///< thread for small target elements, block otherwise
+  thread,    ///< fused, one thread per cell
+  block,     ///< fused, one thread block per tile of cells
+  legacy     ///< separate gather, matrix product and scatter kernels
+};
+
+/// Largest thread block size for the thread kernel with `n0` source DOFs per cell (0 if none).
+template<std::floating_point T>
+int interpolate_thread_block_size(int n0);
+
+/// Largest tile of cells for the block kernel (0 if none fits in shared memory).
+template<std::floating_point T>
+int interpolate_block_tile(int n1, int n0);
+
+/// Fused same-map interpolation on device.
+///
+/// @param[out] u1 Device-side coefficient array to interpolate into
+/// @param[in] u0 Device-side coefficient array to interpolate from
+/// @param[in] n1 No. of DOF per element of u1 (excluding block size)
+/// @param[in] n0 No. of DOF per element of u0 (excluding block size)
+/// @param[in] ncols No. of cells times block size
+/// @param[in] A Interpolation matrix, n1 x n0, row-major (thread kernel)
+/// @param[in] At Transpose of A, n0 x n1, row-major (block kernel)
+/// @param[in] W1 Write map of u1: its DOF map with all but one occurrence of each DOF set to -1
+/// @param[in] M0 DOF map of u0
+/// @param[in] block Use the block kernel instead of the thread kernel
+template<std::floating_point T>
+void d_interpolate_fused(T* u1, const T* u0, int n1, int n0, std::size_t ncols,
+                         const T* A, const T* At, const int* W1, const int* M0,
+                         bool block);
+
 template<std::floating_point T>
 void d_interpolate_same_map(T* u1,
                             T* u0,

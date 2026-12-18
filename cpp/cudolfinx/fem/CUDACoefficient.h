@@ -79,7 +79,9 @@ public:
   /// @param[in] copy_to_host Copy the result to the host vector returned by values().
   /// If false, the call returns without waiting for the device; use
   /// copy_device_values_to_host() before reading values().
-  void interpolate(const CUDACoefficient<T, U>& d_g, bool copy_to_host = true)
+  /// @param[in] kernel Kernel to use (see CUDA::InterpolationKernel)
+  void interpolate(const CUDACoefficient<T, U>& d_g, bool copy_to_host = true,
+                   CUDA::InterpolationKernel kernel = CUDA::InterpolationKernel::automatic)
   {
     auto element0 = d_g.host_function()->function_space()->element();
     assert(element0);
@@ -110,26 +112,44 @@ public:
     // Create interpolation operator IM, mapping g to f, unless cached for this element
     if (!_im_element || !(*_im_element == *element0)) {
       auto [IM, im_shape] = basix::compute_interpolation_operator<T>(element0->basix_element(), element1->basix_element());
-      if (_dIM && IM.size() * sizeof(T) > _dIM_size) {
-        cuMemFree(_dIM);
-        _dIM = 0;
-      }
-      if (!_dIM) {
-        _dIM_size = IM.size() * sizeof(T);
-        CUDA::safeMemAlloc(&_dIM, _dIM_size);
-      }
+      // Transpose, used by the block kernel
+      std::vector<T> IMt(IM.size());
+      for (std::size_t i = 0; i < im_shape[0]; i++)
+        for (std::size_t j = 0; j < im_shape[1]; j++)
+          IMt[j * im_shape[0] + i] = IM[i * im_shape[1] + j];
+      reserve_scratch(_dIM, _dIM_size, IM.size() * sizeof(T));
+      reserve_scratch(_dIMt, _dIMt_size, IMt.size() * sizeof(T));
       CUDA::safeMemcpyHtoD(_dIM, (void*)(IM.data()), IM.size()*sizeof(T));
+      CUDA::safeMemcpyHtoD(_dIMt, (void*)(IMt.data()), IMt.size()*sizeof(T));
       _im_shape = im_shape;
       _im_element = element0;
     }
 
     const int bs = _f->function_space()->dofmap()->bs();
     const std::size_t ncols = _num_cells * bs;
-    reserve_scratch(_dX0, _dX0_size, _im_shape[1] * ncols * sizeof(T));
-    reserve_scratch(_dX1, _dX1_size, _im_shape[0] * ncols * sizeof(T));
+    const int n1 = _im_shape[0];
+    const int n0 = _im_shape[1];
 
-    CUDA::interpolate_same_map<T>(_dvalues, _dvalues_g, _im_shape, _num_cells, bs, _dIM, _dM,
-                                  d_g.device_dof_matrix(), _dX0, _dX1);
+    if (kernel == CUDA::InterpolationKernel::automatic) {
+      if (n1 < 32 && CUDA::interpolate_thread_block_size<T>(n0) > 0)
+        kernel = CUDA::InterpolationKernel::thread;
+      else if (CUDA::interpolate_block_tile<T>(n1, n0) > 0)
+        kernel = CUDA::InterpolationKernel::block;
+      else
+        kernel = CUDA::InterpolationKernel::legacy;
+    }
+
+    if (kernel == CUDA::InterpolationKernel::legacy) {
+      reserve_scratch(_dX0, _dX0_size, _im_shape[1] * ncols * sizeof(T));
+      reserve_scratch(_dX1, _dX1_size, _im_shape[0] * ncols * sizeof(T));
+      CUDA::interpolate_same_map<T>(_dvalues, _dvalues_g, _im_shape, _num_cells, bs, _dIM, _dM,
+                                    d_g.device_dof_matrix(), _dX0, _dX1);
+    } else {
+      CUDA::d_interpolate_fused<T>((T*)_dvalues, (const T*)_dvalues_g, n1, n0, ncols,
+                                   (const T*)_dIM, (const T*)_dIMt, (const int*)device_write_map(),
+                                   (const int*)d_g.device_dof_matrix(),
+                                   kernel == CUDA::InterpolationKernel::block);
+    }
 
     if (copy_to_host)
       copy_device_values_to_host();
@@ -158,6 +178,26 @@ public:
     return _dM;
   }
 
+  /// Device-side write map: the DOF map with every DOF kept in one entry only
+  /// and the other entries set to -1, so that each DOF is written once.
+  /// Built on first use.
+  CUdeviceptr device_write_map()
+  {
+    if (!_dW) {
+      std::vector<std::int32_t> W(_M);
+      std::vector<char> seen(_x->array().size(), 0);
+      for (auto& dof : W) {
+        if (seen[dof])
+          dof = -1;
+        else
+          seen[dof] = 1;
+      }
+      CUDA::safeMemAlloc(&_dW, W.size() * sizeof(std::int32_t));
+      CUDA::safeMemcpyHtoD(_dW, (void*)(W.data()), W.size() * sizeof(std::int32_t));
+    }
+    return _dW;
+  }
+
   ~CUDACoefficient() {
     if (_dvalues)
       cuMemFree(_dvalues);
@@ -165,6 +205,10 @@ public:
         cuMemFree(_dM);
     if (_dIM)
       cuMemFree(_dIM);
+    if (_dIMt)
+      cuMemFree(_dIMt);
+    if (_dW)
+      cuMemFree(_dW);
     if (_dX0)
       cuMemFree(_dX0);
     if (_dX1)
@@ -207,6 +251,11 @@ private:
   CUdeviceptr _dIM = 0;
   std::size_t _dIM_size = 0;
   std::array<std::size_t, 2> _im_shape = {0, 0};
+  CUdeviceptr _dIMt = 0;
+  std::size_t _dIMt_size = 0;
+
+  // Write map (see device_write_map())
+  CUdeviceptr _dW = 0;
 
   // Scratch buffers for cell-wise values of the source and target functions
   CUdeviceptr _dX0 = 0;
