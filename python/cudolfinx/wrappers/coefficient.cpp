@@ -37,9 +37,11 @@ void declare_cuda_coefficient(nb::module_& m, std::string type)
            k = K::block;
          else if (kernel == "legacy")
            k = K::legacy;
+         else if (kernel == "gemm")
+           k = K::gemm;
          else
            throw std::invalid_argument("Unknown interpolation kernel '" + kernel
-                                       + "'; use 'auto', 'thread', 'block' or 'legacy'.");
+                                       + "'; use 'auto', 'thread', 'block', 'gemm' or 'legacy'.");
          self.interpolate(d_g, copy_to_host, k);
        },
        nb::arg("d_g"), nb::arg("copy_to_host") = true, nb::arg("kernel") = "auto",

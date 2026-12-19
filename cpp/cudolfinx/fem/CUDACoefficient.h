@@ -144,6 +144,13 @@ public:
       reserve_scratch(_dX1, _dX1_size, _im_shape[0] * ncols * sizeof(T));
       CUDA::interpolate_same_map<T>(_dvalues, _dvalues_g, _im_shape, _num_cells, bs, _dIM, _dM,
                                     d_g.device_dof_matrix(), _dX0, _dX1);
+    } else if (kernel == CUDA::InterpolationKernel::gemm) {
+      reserve_scratch(_dX0, _dX0_size, _im_shape[1] * ncols * sizeof(T));
+      reserve_scratch(_dX1, _dX1_size, _im_shape[0] * ncols * sizeof(T));
+      CUDA::d_interpolate_gemm<T>((T*)_dvalues, (const T*)_dvalues_g, n1, n0, ncols,
+                                  (const T*)_dIMt, (const int*)device_write_map_cell_major(),
+                                  (const int*)d_g.device_dof_matrix_cell_major(), (T*)_dX0,
+                                  (T*)_dX1);
     } else {
       CUDA::d_interpolate_fused<T>((T*)_dvalues, (const T*)_dvalues_g, n1, n0, ncols,
                                    (const T*)_dIM, (const T*)_dIMt, (const int*)device_write_map(),
@@ -185,17 +192,30 @@ public:
   {
     if (!_dW) {
       std::vector<std::int32_t> W(_M);
-      std::vector<char> seen(_x->array().size(), 0);
-      for (auto& dof : W) {
-        if (seen[dof])
-          dof = -1;
-        else
-          seen[dof] = 1;
-      }
-      CUDA::safeMemAlloc(&_dW, W.size() * sizeof(std::int32_t));
-      CUDA::safeMemcpyHtoD(_dW, (void*)(W.data()), W.size() * sizeof(std::int32_t));
+      keep_first_occurrence(W);
+      copy_map_to_device(_dW, W);
     }
     return _dW;
+  }
+
+  /// Device-side DOF map in cell-major order: entry col * n + j is local DOF j of column col
+  /// (the transpose of device_dof_matrix()). Built on first use.
+  CUdeviceptr device_dof_matrix_cell_major() const
+  {
+    if (!_dMc)
+      copy_map_to_device(_dMc, cell_major_map());
+    return _dMc;
+  }
+
+  /// Device-side write map (see device_write_map()) in cell-major order. Built on first use.
+  CUdeviceptr device_write_map_cell_major()
+  {
+    if (!_dWc) {
+      std::vector<std::int32_t> W = cell_major_map();
+      keep_first_occurrence(W);
+      copy_map_to_device(_dWc, W);
+    }
+    return _dWc;
   }
 
   ~CUDACoefficient() {
@@ -209,6 +229,10 @@ public:
       cuMemFree(_dIMt);
     if (_dW)
       cuMemFree(_dW);
+    if (_dMc)
+      cuMemFree(_dMc);
+    if (_dWc)
+      cuMemFree(_dWc);
     if (_dX0)
       cuMemFree(_dX0);
     if (_dX1)
@@ -216,6 +240,36 @@ public:
   }
 
 private:
+  // Set every entry of a DOF map that repeats an earlier entry to -1
+  void keep_first_occurrence(std::vector<std::int32_t>& W) const
+  {
+    std::vector<char> seen(_x->array().size(), 0);
+    for (auto& dof : W) {
+      if (seen[dof])
+        dof = -1;
+      else
+        seen[dof] = 1;
+    }
+  }
+
+  // Transpose of _M: _M[j * ncols + col] becomes entry col * n + j
+  std::vector<std::int32_t> cell_major_map() const
+  {
+    const std::size_t ncols = _num_cells * _f->function_space()->dofmap()->bs();
+    const std::size_t n = _M.size() / ncols;
+    std::vector<std::int32_t> Mc(_M.size());
+    for (std::size_t j = 0; j < n; j++)
+      for (std::size_t col = 0; col < ncols; col++)
+        Mc[col * n + j] = _M[j * ncols + col];
+    return Mc;
+  }
+
+  static void copy_map_to_device(CUdeviceptr& ptr, const std::vector<std::int32_t>& M)
+  {
+    CUDA::safeMemAlloc(&ptr, M.size() * sizeof(std::int32_t));
+    CUDA::safeMemcpyHtoD(ptr, (void*)(M.data()), M.size() * sizeof(std::int32_t));
+  }
+
   // Make sure a device buffer holds at least `size` bytes, reallocating if needed
   static void reserve_scratch(CUdeviceptr& ptr, std::size_t& capacity, std::size_t size)
   {
@@ -256,6 +310,11 @@ private:
 
   // Write map (see device_write_map())
   CUdeviceptr _dW = 0;
+
+  // Cell-major DOF and write maps, used by the gemm kernel. Built on first use; the DOF map is
+  // also built when this coefficient is the (const) source of an interpolation.
+  mutable CUdeviceptr _dMc = 0;
+  CUdeviceptr _dWc = 0;
 
   // Scratch buffers for cell-wise values of the source and target functions
   CUdeviceptr _dX0 = 0;

@@ -50,9 +50,10 @@ class Coefficient:
                 returns it. If False, the call returns without waiting for the
                 device; call ``to_host()`` before reading ``values()``.
             kernel: ``"thread"`` (fused, one thread per cell), ``"block"`` (fused, one
-                thread block per tile of cells), ``"legacy"`` (separate gather, matrix
-                product and scatter kernels) or ``"auto"`` (thread for target elements
-                with fewer than 32 DOFs, block otherwise).
+                thread block per tile of cells), ``"gemm"`` (cell-major gather, cuBLAS
+                matrix product, scatter), ``"legacy"`` (separate gather, matrix product and
+                scatter kernels) or ``"auto"`` (thread for target elements with fewer than
+                32 DOFs, block otherwise).
         """
         return self._cpp_object.interpolate(coeff0._cpp_object, copy_to_host, kernel)
 

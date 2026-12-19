@@ -14,7 +14,7 @@ import basix.ufl
 import cudolfinx as cufem
 from dolfinx import fem, mesh
 
-KERNELS = ["auto", "thread", "block", "legacy"]
+KERNELS = ["auto", "thread", "block", "gemm", "legacy"]
 
 
 def scalar_expr(x):
@@ -138,9 +138,9 @@ def test_different_mesh_rejected():
         cufem.Coefficient(u_to).interpolate(cufem.Coefficient(u_from))
 
 
-@pytest.mark.parametrize("kernel", ["thread", "block"])
+@pytest.mark.parametrize("kernel", ["thread", "block", "gemm"])
 def test_fused_deterministic(kernel):
-    """The fused kernels write each DOF once, so repeated results are bitwise equal."""
+    """The fused and gemm kernels write each DOF once, so repeated results are bitwise equal."""
     domain = make_mesh(mesh.CellType.hexahedron, n=6)
     u_from = fem.Function(fem.functionspace(domain, ("Lagrange", 3)))
     u_from.interpolate(scalar_expr)
