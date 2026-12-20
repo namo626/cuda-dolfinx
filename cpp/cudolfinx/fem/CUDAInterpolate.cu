@@ -9,6 +9,10 @@
 #include <stdexcept>
 #include <string>
 #include <algorithm>
+#include <type_traits>
+#include <cstdlib>
+#include <cstdio>
+#include <utility>
 
 // Assign A with entries of B as specified in M.
 // A and M are of size n.
@@ -140,16 +144,52 @@ __global__ void _interpolate_thread(T* __restrict__ u1, const T* __restrict__ u0
     }
 }
 
-// One block per tile of K consecutive columns. The tile's source values are gathered into
-// shared memory xs[j * K + c], thread i computes row i of the result for all K columns, using
-// At = A^T (n0 x n1, so that threads read consecutive entries), and the results ys[i * K + c]
-// are scattered by all threads. Each entry of A is read once per tile instead of once per column.
-template<std::floating_point T, int K>
+// Load C consecutive entries of shared memory into registers, with 16-byte vector loads where
+// possible. p must be 16-byte aligned.
+template<std::floating_point T, int C>
+__device__ inline void load_shared(T (&x)[C], const T* p) {
+    if constexpr (std::is_same_v<T, double> && C % 2 == 0) {
+#pragma unroll
+        for (int c = 0; c < C / 2; c++) {
+            const double2 v = reinterpret_cast<const double2*>(p)[c];
+            x[2 * c] = v.x;
+            x[2 * c + 1] = v.y;
+        }
+    } else if constexpr (std::is_same_v<T, float> && C % 4 == 0) {
+#pragma unroll
+        for (int c = 0; c < C / 4; c++) {
+            const float4 v = reinterpret_cast<const float4*>(p)[c];
+            x[4 * c] = v.x;
+            x[4 * c + 1] = v.y;
+            x[4 * c + 2] = v.z;
+            x[4 * c + 3] = v.w;
+        }
+    } else {
+#pragma unroll
+        for (int c = 0; c < C; c++)
+            x[c] = p[c];
+    }
+}
+
+// One block per tile of K consecutive columns.
+//
+// 1. The tile's source values are gathered into shared memory, xs[j * K + c].
+// 2. Each thread computes an R x C register tile of the result: rows i = ib + rg + r * RG
+//    (r < R) for columns cg * C + c (c < C), where RG = blockDim.x / (K / C), rg = threadIdx.x % RG
+//    and cg = threadIdx.x / RG. RG is a multiple of 32, so all threads of a warp share cg and
+//    their xs loads are broadcasts; each loaded xs value is used R times and each loaded entry of
+//    At = A^T (n0 x n1, so that threads read consecutive entries) C times. Rows are processed in
+//    passes of RG * R.
+// 3. The results ys[i * (K + 1) + c] (padded to avoid bank conflicts) are scattered by all threads.
+// Each entry of A is read once per tile instead of once per column.
+template<std::floating_point T, int K, int R, int C>
 __global__ void _interpolate_block(T* __restrict__ u1, const T* __restrict__ u0,
                                    const T* __restrict__ At, const int* __restrict__ W1,
                                    const int* __restrict__ M0, int n1, int n0,
                                    std::size_t ncols) {
-    extern __shared__ unsigned char _smem_block[];
+    static_assert(K % C == 0);
+    constexpr int YS = K + 1;
+    extern __shared__ __align__(16) unsigned char _smem_block[];
     T* xs = reinterpret_cast<T*>(_smem_block);
     T* ys = xs + n0 * K;
     const std::size_t col0 = static_cast<std::size_t>(blockIdx.x) * K;
@@ -162,20 +202,45 @@ __global__ void _interpolate_block(T* __restrict__ u1, const T* __restrict__ u0,
     }
     __syncthreads();
 
-    for (int i = threadIdx.x; i < n1; i += blockDim.x) {
-        T acc[K];
+    const int RG = blockDim.x / (K / C);
+    const int rg = threadIdx.x % RG;
+    const int cg = threadIdx.x / RG;
+    for (int ib = 0; ib < n1; ib += RG * R) {
+        int row[R];
+        bool valid[R];
 #pragma unroll
-        for (int c = 0; c < K; c++)
-            acc[c] = 0;
-        for (int j = 0; j < n0; j++) {
-            const T a = At[j * n1 + i];
-#pragma unroll
-            for (int c = 0; c < K; c++)
-                acc[c] += a * xs[j * K + c];
+        for (int r = 0; r < R; r++) {
+            row[r] = ib + rg + r * RG;
+            valid[r] = row[r] < n1;
         }
+
+        T acc[R][C];
 #pragma unroll
-        for (int c = 0; c < K; c++)
-            ys[i * K + c] = acc[c];
+        for (int r = 0; r < R; r++)
+#pragma unroll
+            for (int c = 0; c < C; c++)
+                acc[r][c] = 0;
+
+        for (int j = 0; j < n0; j++) {
+            T x[C];
+            load_shared<T, C>(x, xs + j * K + cg * C);
+            T a[R];
+#pragma unroll
+            for (int r = 0; r < R; r++)
+                a[r] = valid[r] ? At[j * n1 + row[r]] : T(0);
+#pragma unroll
+            for (int r = 0; r < R; r++)
+#pragma unroll
+                for (int c = 0; c < C; c++)
+                    acc[r][c] += a[r] * x[c];
+        }
+
+#pragma unroll
+        for (int r = 0; r < R; r++)
+            if (valid[r])
+#pragma unroll
+                for (int c = 0; c < C; c++)
+                    ys[row[r] * YS + cg * C + c] = acc[r][c];
     }
     __syncthreads();
 
@@ -185,7 +250,7 @@ __global__ void _interpolate_block(T* __restrict__ u1, const T* __restrict__ u0,
         if (c < kc) {
             const int dof = W1[i * ncols + col0 + c];
             if (dof >= 0)
-                u1[dof] = ys[e];
+                u1[dof] = ys[i * YS + c];
         }
     }
 }
@@ -194,16 +259,84 @@ namespace {
 // Shared memory available to a block without opting in to more
 constexpr std::size_t smem_limit = 48 * 1024;
 
+// Largest shared memory per block the current device allows after opting in
+std::size_t smem_optin_limit() {
+    int device = 0, bytes = 0;
+    if (cudaGetDevice(&device) != cudaSuccess
+        || cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device)
+               != cudaSuccess)
+        return smem_limit;
+    return std::max(static_cast<std::size_t>(bytes), smem_limit);
+}
+
+template<std::floating_point T>
+std::size_t block_smem(int n1, int n0, int K) {
+    return (static_cast<std::size_t>(n0) * K + static_cast<std::size_t>(n1) * (K + 1)) * sizeof(T);
+}
+
+template<std::floating_point T, int K, int R, int C>
+void launch_block(T* u1, const T* u0, const T* At, const int* W1, const int* M0, int n1, int n0,
+                  std::size_t ncols) {
+    constexpr int groups = K / C;
+    // Threads per column group: enough for all rows in one pass, a multiple of 32, at most 256
+    // threads in the block
+    const int rows = ((n1 + R - 1) / R + 31) / 32 * 32;
+    const int RG = std::clamp(rows, 32, 256 / groups / 32 * 32);
+    const int threads = RG * groups;
+    const std::size_t blocks = (ncols + K - 1) / K;
+    const std::size_t smem = block_smem<T>(n1, n0, K);
+    auto kernel = _interpolate_block<T, K, R, C>;
+    if (smem > smem_limit) {
+        cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               static_cast<int>(smem));
+        if (err != cudaSuccess)
+            throw std::runtime_error(std::string("Cannot set shared memory size of _interpolate_block: ")
+                                     + cudaGetErrorString(err));
+    }
+    kernel<<<blocks, threads, smem>>>(u1, u0, At, W1, M0, n1, n0, ncols);
+    check_launch("_interpolate_block");
+}
+
+// Register tile (R rows x C columns per thread) for the block kernel. The default (2, 4) was the
+// fastest or close to it on an RTX 4060 (float32, hex Q5->Q4, tet P5->P4, hex Q3->Q3).
+// TEMPORARY tuning hook, to be removed before upstreaming: CUDOLFINX_BLOCK_CFG="R,C" selects
+// another tile, with R in {1, 2, 4} and C in {4, 8, 16} (C <= K).
+std::pair<int, int> block_register_tile() {
+    if (const char* cfg = std::getenv("CUDOLFINX_BLOCK_CFG")) {
+        int R = 0, C = 0;
+        if (std::sscanf(cfg, "%d,%d", &R, &C) == 2 && (R == 1 || R == 2 || R == 4)
+            && (C == 4 || C == 8 || C == 16))
+            return {R, C};
+        throw std::runtime_error("CUDOLFINX_BLOCK_CFG must be \"R,C\" with R in {1, 2, 4} and C in "
+                                 "{4, 8, 16}, got \"" + std::string(cfg) + "\"");
+    }
+    return {2, 4};
+}
+
+template<std::floating_point T, int K, int C>
+void launch_block_rows(int R, T* u1, const T* u0, const T* At, const int* W1, const int* M0,
+                       int n1, int n0, std::size_t ncols) {
+    switch (R) {
+    case 1: launch_block<T, K, 1, C>(u1, u0, At, W1, M0, n1, n0, ncols); break;
+    case 2: launch_block<T, K, 2, C>(u1, u0, At, W1, M0, n1, n0, ncols); break;
+    default: launch_block<T, K, 4, C>(u1, u0, At, W1, M0, n1, n0, ncols); break;
+    }
+}
+
 template<std::floating_point T, int K>
 void launch_block(T* u1, const T* u0, const T* At, const int* W1, const int* M0, int n1, int n0,
                   std::size_t ncols) {
-    const int threads = std::clamp((n1 + 31) / 32 * 32, 64, 256);
-    const std::size_t blocks = (ncols + K - 1) / K;
-    const std::size_t smem = static_cast<std::size_t>(n0 + n1) * K * sizeof(T);
-    _interpolate_block<T, K><<<blocks, threads, smem>>>(u1, u0, At, W1, M0, n1, n0, ncols);
-    check_launch("_interpolate_block");
+    auto [R, C] = block_register_tile();
+    if constexpr (K >= 16)
+        if (C == 16)
+            return launch_block_rows<T, K, 16>(R, u1, u0, At, W1, M0, n1, n0, ncols);
+    if constexpr (K >= 8)
+        if (C >= 8)
+            return launch_block_rows<T, K, 8>(R, u1, u0, At, W1, M0, n1, n0, ncols);
+    launch_block_rows<T, K, 4>(R, u1, u0, At, W1, M0, n1, n0, ncols);
 }
 }
+
 
 namespace dolfinx::CUDA {
 
@@ -217,13 +350,15 @@ int interpolate_thread_block_size(int n0) {
     return 0;
 }
 
-/// Largest tile size K (16, 8, 4, 2 or 1) for which the block kernel fits in shared memory,
-/// or 0 if none does.
+/// Tile size K (16, 8 or 4 columns) for the block kernel: the largest that fits in the default
+/// 48 KB of shared memory, otherwise the largest that fits in what the device allows after
+/// opting in, or 0 if none does.
 template<std::floating_point T>
 int interpolate_block_tile(int n1, int n0) {
-    for (int K : {16, 8, 4, 2, 1})
-        if (static_cast<std::size_t>(n0 + n1) * K * sizeof(T) <= smem_limit)
-            return K;
+    for (std::size_t limit : {smem_limit, smem_optin_limit()})
+        for (int K : {16, 8, 4})
+            if (block_smem<T>(n1, n0, K) <= limit)
+                return K;
     return 0;
 }
 
@@ -246,8 +381,6 @@ void d_interpolate_fused(T* u1, const T* u0, int n1, int n0, std::size_t ncols,
     case 16: launch_block<T, 16>(u1, u0, At, W1, M0, n1, n0, ncols); break;
     case 8: launch_block<T, 8>(u1, u0, At, W1, M0, n1, n0, ncols); break;
     case 4: launch_block<T, 4>(u1, u0, At, W1, M0, n1, n0, ncols); break;
-    case 2: launch_block<T, 2>(u1, u0, At, W1, M0, n1, n0, ncols); break;
-    case 1: launch_block<T, 1>(u1, u0, At, W1, M0, n1, n0, ncols); break;
     default:
         throw std::runtime_error("Element too large for the block interpolation kernel.");
     }

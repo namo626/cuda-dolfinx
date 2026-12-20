@@ -159,3 +159,12 @@ def test_unknown_kernel_rejected():
     u_from = fem.Function(fem.functionspace(domain, ("Lagrange", 2)))
     with pytest.raises(ValueError, match="Unknown interpolation kernel"):
         cufem.Coefficient(u_to).interpolate(cufem.Coefficient(u_from), kernel="fast")
+
+
+def test_block_large_element():
+    """Q8 -> Q8 needs more than 48 KB of shared memory in the block kernel (opt-in path)."""
+    domain = make_mesh(mesh.CellType.hexahedron, n=2)
+    equi = basix.LagrangeVariant.equispaced
+    V_to = fem.functionspace(domain, basix.ufl.element("Lagrange", "hexahedron", 8, equi))
+    V_from = fem.functionspace(domain, ("Lagrange", 8))
+    check_interpolation(V_to, V_from, scalar_expr, rtol=1e-10, atol=1e-10)
