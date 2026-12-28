@@ -1,0 +1,253 @@
+// Copyright (C) 2026 Chayanon Wichitrnithed
+//
+// This file is part of cuDOLFINX
+//
+// SPDX-License-Identifier:    LGPL-3.0-or-later
+
+#include "CUDAMatrixFree.h"
+#include <cuda_runtime.h>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+// Set to true once the kernel is written. Until then, applying the operator throws.
+constexpr bool mass_implemented = false;
+constexpr bool laplace_implemented = false;
+
+// Contract one direction of a tensor with a 1D matrix (Q x N, row-major), where N = P + 1.
+//
+// With s the index in direction Dir (0, 1, 2 for i, j, k), the other two being fixed:
+//   Transpose = false (DOFs to points):  out[.., r, ..] = sum_{s < N} mat[r * N + s] in[.., s, ..]
+//   Transpose = true  (points to DOFs):  out[.., r, ..] = sum_{s < Q} mat[s * N + r] in[.., s, ..]
+//
+// in and out are shared-memory buffers of Q^3 entries, always indexed [i * Q * Q + j * Q + k]:
+// tensors with extents smaller than Q leave the rest of the buffer unused.
+//
+// Called by all Q^3 threads of a block, thread (i, j, k) computing out(i, j, k). Threads outside
+// the extents of out must not write. If the passes run in the order Dir = 2, 1, 0 and then
+// 0, 1, 2 for the transposes, the extents of out are
+//   Transpose = false:  N in directions < Dir,   Q in directions >= Dir
+//   Transpose = true:   N in directions <= Dir,  Q in directions > Dir
+//
+// This is the function to replace with a tensor-core (DMMA) version later, so keep it free of
+// anything specific to one operator. It does not synchronize: the caller does.
+template <std::floating_point T, int N, int Q, int Dir, bool Transpose>
+__device__ __forceinline__ void contract(const T* mat, const T* in, T* out, int i, int j, int k) {
+    static_assert(0 <= Dir && Dir < 3);
+    // TODO
+    int ind = i*Q*Q + j*Q + k;
+
+    T dot = 0.;
+    int I, J, K; // extents
+    if (!Transpose) {
+      if (Dir == 2) {
+        I = N;
+        J = N;
+        K = Q;
+      } else if (Dir == 1) {
+        I = N;
+        J = Q;
+        K = Q;
+      } else {
+        I = Q;
+        J = Q;
+        K = Q;
+      }
+      // extent check
+      if (i < I && j < J && k < K) {
+        for (int s = 0; s < N; s++) {
+          int ind_x;
+          if (Dir == 2) {
+            ind_x = i * Q * Q + j * Q + s;
+          } else if (Dir == 1) {
+            ind_x = i * Q * Q + s * Q + k;
+          } else {
+            ind_x = s * Q * Q + j * Q + k;
+          }
+          dot += mat[Dir * N + s] * in[ind_x];
+        }
+        out[ind] = dot;
+      }
+    } else { // if transpose
+      if (Dir == 0) {
+        I = N;
+        J = Q;
+        K = Q;
+      } else if (Dir == 1) {
+        I = N;
+        J = N;
+        K = Q;
+      } else {
+        I = N;
+        J = N;
+        K = N;
+      }
+      // extent check
+      if (i < I && j < J && k < K) {
+        for (int s = 0; s < Q; s++) {
+          if (Dir == 2) {
+            ind_x = i * Q * Q + j * Q + s;
+          } else if (Dir == 1) {
+            ind_x = i * Q * Q + s * Q + k;
+          } else {
+            ind_x = s * Q * Q + j * Q + k;
+          }
+          dot += mat[s * N + Dir] * in[ind_x];
+        }
+        out[ind] = dot;
+      }
+    }
+}
+
+// Mass operator on one cell per block, with one thread per quadrature point.
+// D has one value per point: w |det J|.
+template <std::floating_point T, int P, int Q>
+__global__ void _mass_operator(T* y, const T* x, const T* phi, const T* D, const int* dofmap,
+                               const signed char* bc) {
+    constexpr int N = P + 1;
+    static_assert(Q >= N);
+
+    const int cell = blockIdx.x;
+    const int i = threadIdx.z;
+    const int j = threadIdx.y;
+    const int k = threadIdx.x;
+
+    __shared__ T u[Q * Q * Q];
+    __shared__ T v[Q * Q * Q];
+
+    // TODO load: u(i, j, k) = x[dof] for i, j, k < N, or 0 where bc[dof] is set.
+    //            bc is nullptr if there are no constrained DOFs.
+
+    // TODO passes 1-3, DOFs to points: contract<T, N, Q, Dir, false> for Dir = 2, 1, 0
+    contract<T, N, Q, 2, false>(phi, u, v, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 1, false>(phi, v, u, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 0, false>(phi, u, v, i, j, k);
+    __syncthreads();
+    // TODO scale by D at the quadrature points
+
+    // TODO passes 4-6, points to DOFs: contract<T, N, Q, Dir, true> for Dir = 0, 1, 2
+    contract<T, N, Q, 0, true>(phi, u, v, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 1, true>(phi, v, u, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 2, true>(phi, u, v, i, j, k);
+    __syncthreads();
+
+    // TODO store: atomicAdd to y[dof] for i, j, k < N, skipping DOFs where bc[dof] is set
+}
+
+// Laplace operator on one cell per block, with one thread per quadrature point.
+// D has six values per point, the upper triangle of G = w |det J| J^-1 J^-T, stored as
+// D[(6 * cell + comp) * Q^3 + point] with comp = 00, 01, 02, 11, 12, 22.
+template <std::floating_point T, int P, int Q>
+__global__ void _laplace_operator(T* y, const T* x, const T* phi, const T* dphi, const T* D,
+                                  const int* dofmap, const signed char* bc) {
+    constexpr int N = P + 1;
+    static_assert(Q >= N);
+
+    // TODO load, as in _mass_operator
+
+    // TODO gradient at the points: dphi in one direction and phi in the two others.
+    //      For Q = N with GLL points phi is the identity, so only the dphi passes remain.
+
+    // TODO multiply by G at the points
+
+    // TODO transposed passes, summed over the three components
+
+    // TODO store, as in _mass_operator
+}
+
+// Set y[dofs[i]] = x[dofs[i]]
+template <std::floating_point T>
+__global__ void _copy_entries(T* y, const T* x, const int* dofs, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        y[dofs[i]] = x[dofs[i]];
+}
+
+void check_launch(const char* kernel) {
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string("Launch of ") + kernel + " failed: " +
+                                 cudaGetErrorString(err));
+    }
+}
+
+template <std::floating_point T, int P, int Q>
+void launch(dolfinx::CUDA::MatrixFreeKind kind, T* y, const T* x,
+            const dolfinx::CUDA::MatrixFreeData<T>& data) {
+    using dolfinx::CUDA::MatrixFreeKind;
+    // Q = 10 is the most that fits in a block (1024 threads)
+    static_assert(Q * Q * Q <= 1024);
+    const dim3 block(Q, Q, Q);
+
+    switch (kind) {
+    case MatrixFreeKind::mass:
+        if (!mass_implemented)
+            throw std::runtime_error("The matrix-free mass kernel is not implemented yet.");
+        _mass_operator<T, P, Q><<<data.num_cells, block>>>(y, x, data.phi, data.D, data.dofmap,
+                                                           data.bc_markers);
+        check_launch("_mass_operator");
+        break;
+    case MatrixFreeKind::laplace:
+        if (!laplace_implemented)
+            throw std::runtime_error("The matrix-free Laplace kernel is not implemented yet.");
+        _laplace_operator<T, P, Q><<<data.num_cells, block>>>(y, x, data.phi, data.dphi, data.D,
+                                                              data.dofmap, data.bc_markers);
+        check_launch("_laplace_operator");
+        break;
+    }
+}
+
+// Pick the kernel for the number of quadrature points: GLL (P + 1) or Gauss (P + 2)
+template <std::floating_point T, int P>
+void dispatch(dolfinx::CUDA::MatrixFreeKind kind, T* y, const T* x,
+              const dolfinx::CUDA::MatrixFreeData<T>& data) {
+    if (data.Q == P + 1)
+        launch<T, P, P + 1>(kind, y, x, data);
+    else if (data.Q == P + 2)
+        launch<T, P, P + 2>(kind, y, x, data);
+    else
+        throw std::runtime_error("No matrix-free kernel for degree " + std::to_string(P) +
+                                 " with " + std::to_string(data.Q) + " points per direction.");
+}
+
+} // namespace
+
+namespace dolfinx::CUDA {
+
+template <std::floating_point T>
+void d_apply_matrix_free(MatrixFreeKind kind, T* y, const T* x, const MatrixFreeData<T>& data) {
+    if (data.num_cells == 0)
+        return;
+
+    switch (data.P) {
+    case 1: return dispatch<T, 1>(kind, y, x, data);
+    case 2: return dispatch<T, 2>(kind, y, x, data);
+    case 3: return dispatch<T, 3>(kind, y, x, data);
+    case 4: return dispatch<T, 4>(kind, y, x, data);
+    case 5: return dispatch<T, 5>(kind, y, x, data);
+    case 6: return dispatch<T, 6>(kind, y, x, data);
+    case 7: return dispatch<T, 7>(kind, y, x, data);
+    case 8: return dispatch<T, 8>(kind, y, x, data);
+    default: throw std::runtime_error("Matrix-free operators support degrees 1 to 8.");
+    }
+}
+
+template <std::floating_point T>
+void d_copy_entries(T* y, const T* x, const std::int32_t* dofs, std::int32_t n) {
+    if (n == 0)
+        return;
+    const int num_threads = 256;
+    _copy_entries<<<(n + num_threads - 1) / num_threads, num_threads>>>(y, x, dofs, n);
+    check_launch("_copy_entries");
+}
+
+template void d_apply_matrix_free<double>(MatrixFreeKind, double*, const double*,
+                                          const MatrixFreeData<double>&);
+template void d_copy_entries<double>(double*, const double*, const std::int32_t*, std::int32_t);
+
+} // namespace dolfinx::CUDA

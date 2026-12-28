@@ -13,6 +13,7 @@ namespace cudolfinx_wrappers
 void fem(nb::module_& m);
 void petsc(nb::module_& m_fem);
 void coefficient(nb::module_& m);
+void matrix_free(nb::module_& m);
 } // namespace cudolfinx_wrappers
 
 NB_MODULE(cpp, m)
@@ -29,4 +30,5 @@ NB_MODULE(cpp, m)
   cudolfinx_wrappers::fem(fem);
   cudolfinx_wrappers::petsc(fem);
   cudolfinx_wrappers::coefficient(fem);
+  cudolfinx_wrappers::matrix_free(fem);
 }

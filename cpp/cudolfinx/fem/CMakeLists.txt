@@ -8,6 +8,8 @@ set(HEADERS_fem
     ${CMAKE_CURRENT_SOURCE_DIR}/CUDAFormCoefficients.h
     ${CMAKE_CURRENT_SOURCE_DIR}/CUDAFormIntegral.h
     ${CMAKE_CURRENT_SOURCE_DIR}/CUDAInterpolate.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/CUDAMatrixFree.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/CUDAMatrixFreeOperator.h
     ${CMAKE_CURRENT_SOURCE_DIR}/petsc.h
     ${CMAKE_CURRENT_SOURCE_DIR}/utils.h
     PARENT_SCOPE
@@ -19,4 +21,5 @@ target_sources(
           ${CMAKE_CURRENT_SOURCE_DIR}/CUDADofMap.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/CUDAFormIntegral.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/CUDAInterpolate.cu
+          ${CMAKE_CURRENT_SOURCE_DIR}/CUDAMatrixFree.cu
 )

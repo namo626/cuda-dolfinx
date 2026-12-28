@@ -60,6 +60,7 @@ nanobind_add_module(
   cudolfinx/wrappers/fem.cpp
   cudolfinx/wrappers/petsc.cpp
   cudolfinx/wrappers/coefficient.cpp
+  cudolfinx/wrappers/matrix_free.cpp
 )
 
 # Add strict compiler flags include(CheckCXXCompilerFlag)
