@@ -37,15 +37,16 @@ __device__ __forceinline__ void contract(const T* mat, const T* in, T* out, int 
     static_assert(0 <= Dir && Dir < 3);
     // TODO
     int ind = i*Q*Q + j*Q + k;
+    const int r = Dir == 0 ? i : (Dir == 1 ? j : k);
 
     T dot = 0.;
     int I, J, K; // extents
-    if (!Transpose) {
-      if (Dir == 2) {
+    if constexpr (!Transpose) {
+      if constexpr (Dir == 2) {
         I = N;
         J = N;
         K = Q;
-      } else if (Dir == 1) {
+      } else if constexpr (Dir == 1) {
         I = N;
         J = Q;
         K = Q;
@@ -58,23 +59,23 @@ __device__ __forceinline__ void contract(const T* mat, const T* in, T* out, int 
       if (i < I && j < J && k < K) {
         for (int s = 0; s < N; s++) {
           int ind_x;
-          if (Dir == 2) {
+          if constexpr (Dir == 2) {
             ind_x = i * Q * Q + j * Q + s;
-          } else if (Dir == 1) {
+          } else if constexpr (Dir == 1) {
             ind_x = i * Q * Q + s * Q + k;
           } else {
             ind_x = s * Q * Q + j * Q + k;
           }
-          dot += mat[Dir * N + s] * in[ind_x];
+          dot += mat[r*N + s] * in[ind_x];
         }
         out[ind] = dot;
       }
     } else { // if transpose
-      if (Dir == 0) {
+      if constexpr (Dir == 0) {
         I = N;
         J = Q;
         K = Q;
-      } else if (Dir == 1) {
+      } else if constexpr (Dir == 1) {
         I = N;
         J = N;
         K = Q;
@@ -86,14 +87,15 @@ __device__ __forceinline__ void contract(const T* mat, const T* in, T* out, int 
       // extent check
       if (i < I && j < J && k < K) {
         for (int s = 0; s < Q; s++) {
-          if (Dir == 2) {
+            int ind_x;
+          if constexpr (Dir == 2) {
             ind_x = i * Q * Q + j * Q + s;
-          } else if (Dir == 1) {
+          } else if constexpr (Dir == 1) {
             ind_x = i * Q * Q + s * Q + k;
           } else {
             ind_x = s * Q * Q + j * Q + k;
           }
-          dot += mat[s * N + Dir] * in[ind_x];
+          dot += mat[s*N + r] * in[ind_x];
         }
         out[ind] = dot;
       }
