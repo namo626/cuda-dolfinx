@@ -20,9 +20,11 @@ from dolfinx.fem import petsc as fe_petsc
 def make_space(
     degree, cell_type=mesh.CellType.hexahedron, variant=basix.LagrangeVariant.gll_warped
 ):
-    """Create a Lagrange space on a box with non-affine cells."""
+    """Create a Lagrange space on a box with non-affine cells of different volumes."""
     domain = mesh.create_box(MPI.COMM_WORLD, [[0, 0, 0], [1, 1, 1]], [3, 2, 2], cell_type)
     x = domain.geometry.x
+    # The first term makes det J vary within and between cells: a shear alone keeps it constant
+    x[:, 0] += 0.3 * x[:, 0] * (x[:, 0] + x[:, 1])
     x[:, 0] += 0.05 * np.sin(3 * x[:, 1]) * np.cos(2 * x[:, 2])
     element = basix.ufl.element("Lagrange", domain.basix_cell(), degree, variant)
     return fem.functionspace(domain, element)

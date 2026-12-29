@@ -12,7 +12,7 @@
 namespace {
 
 // Set to true once the kernel is written. Until then, applying the operator throws.
-constexpr bool mass_implemented = false;
+constexpr bool mass_implemented = true;
 constexpr bool laplace_implemented = false;
 
 // Contract one direction of a tensor with a 1D matrix (Q x N, row-major), where N = P + 1.
@@ -35,7 +35,6 @@ constexpr bool laplace_implemented = false;
 template <std::floating_point T, int N, int Q, int Dir, bool Transpose>
 __device__ __forceinline__ void contract(const T* mat, const T* in, T* out, int i, int j, int k) {
     static_assert(0 <= Dir && Dir < 3);
-    // TODO
     int ind = i*Q*Q + j*Q + k;
     const int r = Dir == 0 ? i : (Dir == 1 ? j : k);
 
@@ -114,31 +113,55 @@ __global__ void _mass_operator(T* y, const T* x, const T* phi, const T* D, const
     const int i = threadIdx.z;
     const int j = threadIdx.y;
     const int k = threadIdx.x;
+    const int ind_N = i*N*N + j*N + k;
+    const int ind_Q = i*Q*Q + j*Q + k;
 
     __shared__ T u[Q * Q * Q];
     __shared__ T v[Q * Q * Q];
 
-    // TODO load: u(i, j, k) = x[dof] for i, j, k < N, or 0 where bc[dof] is set.
+    //  load: u(i, j, k) = x[dof] for i, j, k < N, or 0 where bc[dof] is set.
     //            bc is nullptr if there are no constrained DOFs.
+    const bool is_node = i < N && j < N && k < N;
+    const int dof = is_node ? dofmap[cell*N*N*N + ind_N] : -1;
 
-    // TODO passes 1-3, DOFs to points: contract<T, N, Q, Dir, false> for Dir = 2, 1, 0
+    if (is_node) {
+      if (!bc) {
+        u[ind_Q] = x[dof];
+      } else {
+        if (bc[dof]) {
+          u[ind_Q] = 0;
+        } else {
+          u[ind_Q] = x[dof];
+        }
+      }
+    }
+    __syncthreads();
+
     contract<T, N, Q, 2, false>(phi, u, v, i, j, k);
     __syncthreads();
     contract<T, N, Q, 1, false>(phi, v, u, i, j, k);
     __syncthreads();
     contract<T, N, Q, 0, false>(phi, u, v, i, j, k);
     __syncthreads();
-    // TODO scale by D at the quadrature points
-
-    // TODO passes 4-6, points to DOFs: contract<T, N, Q, Dir, true> for Dir = 0, 1, 2
+    // scale by D at the quadrature points
+    u[ind_Q] = D[cell*Q*Q*Q + ind_Q]*v[ind_Q];
+    __syncthreads();
     contract<T, N, Q, 0, true>(phi, u, v, i, j, k);
     __syncthreads();
     contract<T, N, Q, 1, true>(phi, v, u, i, j, k);
     __syncthreads();
     contract<T, N, Q, 2, true>(phi, u, v, i, j, k);
-    __syncthreads();
 
-    // TODO store: atomicAdd to y[dof] for i, j, k < N, skipping DOFs where bc[dof] is set
+    if (is_node) {
+        if (!bc) {
+           atomicAdd(&y[dof], v[ind_Q]); 
+        } else {
+            if (!bc[dof]) {
+                atomicAdd(&y[dof], v[ind_Q]);
+            }
+        }
+    }
+    
 }
 
 // Laplace operator on one cell per block, with one thread per quadrature point.
