@@ -267,13 +267,34 @@ private:
           Dc[q] = W[q] * std::abs(detJ);
           break;
         case CUDA::MatrixFreeKind::laplace:
-          // TODO: Dc[comp * nq + q] = upper triangle of W[q] |det J| J^-1 J^-T,
-          //       with comp = 00, 01, 02, 11, 12, 22
-          throw std::runtime_error("The matrix-free Laplace operator is not implemented yet.");
+          std::array<std::array<T, 3>, 3> R;
+          R[0] = crossProduct({J[0][1], J[1][1], J[2][1]},
+                                 {J[0][2], J[1][2], J[2][2]});
+          R[1] = crossProduct({J[0][2], J[1][2], J[2][2]},
+                                 {J[0][0], J[1][0], J[2][0]});
+          R[2] = crossProduct({J[0][0], J[1][0], J[2][0]},
+                                 {J[0][1], J[1][1], J[2][1]});
+          const T s = W[q] / std::abs(detJ);
+          int comp = 0;
+          for (int a = 0; a < 3; a++) {
+            for (int b = a; b < 3; b++, comp++) {
+              Dc[comp*nq + q] = s * (R[a][0]*R[b][0] + R[a][1]*R[b][1] +
+                                     R[a][2]*R[b][2]);
+            }
+          }
+          break;
         }
       }
     }
     return D;
+  }
+
+  static std::array<T, 3> crossProduct(const std::array<T,3>& a, const std::array<T,3>& b) const {
+    return {
+      a[1]*b[2] - a[2]*b[1],
+      a[2]*b[0] - a[0]*b[2],
+      a[0]*b[1] - a[1]*b[0]
+    };
   }
 
   template <typename S>
