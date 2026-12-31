@@ -13,7 +13,7 @@ namespace {
 
 // Set to true once the kernel is written. Until then, applying the operator throws.
 constexpr bool mass_implemented = true;
-constexpr bool laplace_implemented = false;
+constexpr bool laplace_implemented = true;
 
 // Contract one direction of a tensor with a 1D matrix (Q x N, row-major), where N = P + 1.
 //
@@ -177,13 +177,15 @@ __global__ void _laplace_operator(T* y, const T* x, const T* phi, const T* dphi,
     const int i = threadIdx.z;
     const int j = threadIdx.y;
     const int k = threadIdx.x;
+    const int ind_N = i*N*N + j*N + k;
+    const int ind_Q = i*Q*Q + j*Q + k;
     
     __shared__ T u[Q * Q * Q];
     __shared__ T v[Q * Q * Q];
     __shared__ T w[Q * Q * Q];
     __shared__ T g[3][Q*Q*Q];
 
-    // TODO load, as in _mass_operator
+    //  load, as in _mass_operator
     //  load: u(i, j, k) = x[dof] for i, j, k < N, or 0 where bc[dof] is set.
     //            bc is nullptr if there are no constrained DOFs.
     const bool is_node = i < N && j < N && k < N;
@@ -202,7 +204,7 @@ __global__ void _laplace_operator(T* y, const T* x, const T* phi, const T* dphi,
     }
     __syncthreads();
 
-    // TODO gradient at the points: dphi in one direction and phi in the two others.
+    //  gradient at the points: dphi in one direction and phi in the two others.
     //      For Q = N with GLL points phi is the identity, so only the dphi passes remain.
     // 1st component
     contract<T, N, Q, 2, false>(phi, u, v, i, j, k);
@@ -221,29 +223,65 @@ __global__ void _laplace_operator(T* y, const T* x, const T* phi, const T* dphi,
     // 3rd component
     contract<T, N, Q, 2, false>(dphi, u, v, i, j, k);
     __syncthreads();
-    contract<T, N, Q, 0, false>(phi, v, w, i, j, k);
+    contract<T, N, Q, 1, false>(phi, v, w, i, j, k);
     __syncthreads();
     contract<T, N, Q, 0, false>(phi, w, &g[2][0], i, j, k);
     __syncthreads();
 
-    // TODO multiply by G at the points
-    std::array<T,3> comps;
+    // multiply by G at the points
+    int comps[3];
+    T g1 = 0;
+    T g2 = 0;
+    T g3 = 0;
+    // 3 gradient components at this q point: U1,U2,U3
+    comps[0] = 0; comps[1] = 1; comps[2] = 2;
+    for (int l = 0; l < 3; l++) 
+        g1 += D[cell*6*Q*Q*Q + comps[l]*Q*Q*Q + ind_Q]*g[l][ind_Q];
+    comps[0] = 1; comps[1] = 3; comps[2] = 4;
+    for (int l = 0; l < 3; l++) 
+        g2 += D[cell*6*Q*Q*Q + comps[l]*Q*Q*Q + ind_Q]*g[l][ind_Q];
+    comps[0] = 2; comps[1] = 4; comps[2] = 5;
+    for (int l = 0; l < 3; l++) 
+        g3 += D[cell*6*Q*Q*Q + comps[l]*Q*Q*Q + ind_Q]*g[l][ind_Q];
+    u[ind_Q] = g1;
+    v[ind_Q] = g2;
+    w[ind_Q] = g3;
 
-    // 3 gradient components
-    comps = {0, 1, 2};
-    for (const auto& comp : comps) 
-        u[ind_Q] += D[cell*6*Q*Q*Q + comp*Q*Q*Q + ind_Q]*g[0][ind_Q];
-    comps = {1, 3, 4};
-    for (const auto& comp : comps) 
-        v[ind_Q] += D[cell*6*Q*Q*Q + comp*Q*Q*Q + ind_Q]*g[1][ind_Q];
-    comps = {3, 4, 5};
-    for (const auto& comp : comps) 
-        w[ind_Q] += D[cell*6*Q*Q*Q + comp*Q*Q*Q + ind_Q]*g[2][ind_Q];
+    __syncthreads();
+
+    // transposed passes, summed over the three components
+    contract<T, N, Q, 0, true>(dphi, u, &g[0][0], i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 1, true>(phi, &g[0][0], u, i, j, k); // u is now S^(2) in doc
+    __syncthreads();
+    contract<T, N, Q, 0, true>(phi, v, &g[0][0], i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 1, true>(dphi, &g[0][0], v, i, j, k); // v is now S^(4)
+    __syncthreads();
+    v[ind_Q] += u[ind_Q]; // v is now S^(2) + S^(4)
+    __syncthreads();
+    contract<T, N, Q, 2, true>(phi, v, u, i, j, k); // u is now H^(1)
+    __syncthreads();
+
+    // second part
+    contract<T, N, Q, 0, true>(phi, w, v, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 1, true>(phi, v, w, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 2, true>(dphi, w, v, i, j, k); // v is now H^(2)
+    __syncthreads();
+    T output = v[ind_Q] + u[ind_Q]; // store H^(1) + H^(2) in register
+
+    // store, as in _mass_operator
+    if (is_node) {
+        if (!bc) {
+           atomicAdd(&y[dof], output); 
+        } else {
+            if (!bc[dof]) {
+                atomicAdd(&y[dof], output);
+            }
+        }
     }
-
-    // TODO transposed passes, summed over the three components
-
-    // TODO store, as in _mass_operator
 }
 
 // Set y[dofs[i]] = x[dofs[i]]
