@@ -173,12 +173,73 @@ __global__ void _laplace_operator(T* y, const T* x, const T* phi, const T* dphi,
     constexpr int N = P + 1;
     static_assert(Q >= N);
 
+    const int cell = blockIdx.x;
+    const int i = threadIdx.z;
+    const int j = threadIdx.y;
+    const int k = threadIdx.x;
+    
+    __shared__ T u[Q * Q * Q];
+    __shared__ T v[Q * Q * Q];
+    __shared__ T w[Q * Q * Q];
+    __shared__ T g[3][Q*Q*Q];
+
     // TODO load, as in _mass_operator
+    //  load: u(i, j, k) = x[dof] for i, j, k < N, or 0 where bc[dof] is set.
+    //            bc is nullptr if there are no constrained DOFs.
+    const bool is_node = i < N && j < N && k < N;
+    const int dof = is_node ? dofmap[cell*N*N*N + ind_N] : -1;
+
+    if (is_node) {
+      if (!bc) {
+        u[ind_Q] = x[dof];
+      } else {
+        if (bc[dof]) {
+          u[ind_Q] = 0;
+        } else {
+          u[ind_Q] = x[dof];
+        }
+      }
+    }
+    __syncthreads();
 
     // TODO gradient at the points: dphi in one direction and phi in the two others.
     //      For Q = N with GLL points phi is the identity, so only the dphi passes remain.
+    // 1st component
+    contract<T, N, Q, 2, false>(phi, u, v, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 1, false>(phi, v, w, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 0, false>(dphi, w, &g[0][0], i, j, k);
+    __syncthreads();
+
+    // 2nd component 
+    contract<T, N, Q, 1, false>(dphi, v, w, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 0, false>(phi, w, &g[1][0], i, j, k);
+    __syncthreads();
+
+    // 3rd component
+    contract<T, N, Q, 2, false>(dphi, u, v, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 0, false>(phi, v, w, i, j, k);
+    __syncthreads();
+    contract<T, N, Q, 0, false>(phi, w, &g[2][0], i, j, k);
+    __syncthreads();
 
     // TODO multiply by G at the points
+    std::array<T,3> comps;
+
+    // 3 gradient components
+    comps = {0, 1, 2};
+    for (const auto& comp : comps) 
+        u[ind_Q] += D[cell*6*Q*Q*Q + comp*Q*Q*Q + ind_Q]*g[0][ind_Q];
+    comps = {1, 3, 4};
+    for (const auto& comp : comps) 
+        v[ind_Q] += D[cell*6*Q*Q*Q + comp*Q*Q*Q + ind_Q]*g[1][ind_Q];
+    comps = {3, 4, 5};
+    for (const auto& comp : comps) 
+        w[ind_Q] += D[cell*6*Q*Q*Q + comp*Q*Q*Q + ind_Q]*g[2][ind_Q];
+    }
 
     // TODO transposed passes, summed over the three components
 
