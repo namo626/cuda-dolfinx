@@ -101,6 +101,9 @@ __device__ __forceinline__ void contract(const T* mat, const T* in, T* out, int 
     }
 }
 
+// Q = N means GLL points, which coincide with the nodes (see dispatch): phi is then the identity and
+// the kernels skip its contractions.
+
 // Mass operator on one cell per block, with one thread per quadrature point.
 // D has one value per point: w |det J|.
 template <std::floating_point T, int P, int Q>
@@ -137,20 +140,25 @@ __global__ void _mass_operator(T* y, const T* x, const T* phi, const T* D, const
     }
     __syncthreads();
 
-    contract<T, N, Q, 2, false>(phi, u, v, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 1, false>(phi, v, u, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 0, false>(phi, u, v, i, j, k);
-    __syncthreads();
-    // scale by D at the quadrature points
-    u[ind_Q] = D[cell*Q*Q*Q + ind_Q]*v[ind_Q];
-    __syncthreads();
-    contract<T, N, Q, 0, true>(phi, u, v, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 1, true>(phi, v, u, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 2, true>(phi, u, v, i, j, k);
+    if constexpr (Q == N) {
+      // GLL points: phi is the identity, so the operator is diagonal
+      v[ind_Q] = D[cell*Q*Q*Q + ind_Q]*u[ind_Q];
+    } else {
+      contract<T, N, Q, 2, false>(phi, u, v, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 1, false>(phi, v, u, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 0, false>(phi, u, v, i, j, k);
+      __syncthreads();
+      // scale by D at the quadrature points
+      u[ind_Q] = D[cell*Q*Q*Q + ind_Q]*v[ind_Q];
+      __syncthreads();
+      contract<T, N, Q, 0, true>(phi, u, v, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 1, true>(phi, v, u, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 2, true>(phi, u, v, i, j, k);
+    }
 
     if (is_node) {
         if (!bc) {
@@ -205,28 +213,35 @@ __global__ void _laplace_operator(T* y, const T* x, const T* phi, const T* dphi,
     __syncthreads();
 
     //  gradient at the points: dphi in one direction and phi in the two others.
-    //      For Q = N with GLL points phi is the identity, so only the dphi passes remain.
-    // 1st component
-    contract<T, N, Q, 2, false>(phi, u, v, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 1, false>(phi, v, w, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 0, false>(dphi, w, &g[0][0], i, j, k);
-    __syncthreads();
+    if constexpr (Q == N) {
+      // GLL points: phi is the identity, so only the dphi passes remain
+      contract<T, N, Q, 0, false>(dphi, u, &g[0][0], i, j, k);
+      contract<T, N, Q, 1, false>(dphi, u, &g[1][0], i, j, k);
+      contract<T, N, Q, 2, false>(dphi, u, &g[2][0], i, j, k);
+      __syncthreads();
+    } else {
+      // 1st component
+      contract<T, N, Q, 2, false>(phi, u, v, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 1, false>(phi, v, w, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 0, false>(dphi, w, &g[0][0], i, j, k);
+      __syncthreads();
 
-    // 2nd component 
-    contract<T, N, Q, 1, false>(dphi, v, w, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 0, false>(phi, w, &g[1][0], i, j, k);
-    __syncthreads();
+      // 2nd component 
+      contract<T, N, Q, 1, false>(dphi, v, w, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 0, false>(phi, w, &g[1][0], i, j, k);
+      __syncthreads();
 
-    // 3rd component
-    contract<T, N, Q, 2, false>(dphi, u, v, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 1, false>(phi, v, w, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 0, false>(phi, w, &g[2][0], i, j, k);
-    __syncthreads();
+      // 3rd component
+      contract<T, N, Q, 2, false>(dphi, u, v, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 1, false>(phi, v, w, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 0, false>(phi, w, &g[2][0], i, j, k);
+      __syncthreads();
+    }
 
     // multiply by G at the points
     int comps[3];
@@ -250,27 +265,36 @@ __global__ void _laplace_operator(T* y, const T* x, const T* phi, const T* dphi,
     __syncthreads();
 
     // transposed passes, summed over the three components
-    contract<T, N, Q, 0, true>(dphi, u, &g[0][0], i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 1, true>(phi, &g[0][0], u, i, j, k); // u is now S^(2) in doc
-    __syncthreads();
-    contract<T, N, Q, 0, true>(phi, v, &g[0][0], i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 1, true>(dphi, &g[0][0], v, i, j, k); // v is now S^(4)
-    __syncthreads();
-    v[ind_Q] += u[ind_Q]; // v is now S^(2) + S^(4)
-    __syncthreads();
-    contract<T, N, Q, 2, true>(phi, v, u, i, j, k); // u is now H^(1)
-    __syncthreads();
+    T output;
+    if constexpr (Q == N) {
+      contract<T, N, Q, 0, true>(dphi, u, &g[0][0], i, j, k);
+      contract<T, N, Q, 1, true>(dphi, v, &g[1][0], i, j, k);
+      contract<T, N, Q, 2, true>(dphi, w, &g[2][0], i, j, k);
+      // each thread reads back only the entries it wrote, so no barrier is needed
+      output = g[0][ind_Q] + g[1][ind_Q] + g[2][ind_Q];
+    } else {
+      contract<T, N, Q, 0, true>(dphi, u, &g[0][0], i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 1, true>(phi, &g[0][0], u, i, j, k); // u is now S^(2) in doc
+      __syncthreads();
+      contract<T, N, Q, 0, true>(phi, v, &g[0][0], i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 1, true>(dphi, &g[0][0], v, i, j, k); // v is now S^(4)
+      __syncthreads();
+      v[ind_Q] += u[ind_Q]; // v is now S^(2) + S^(4)
+      __syncthreads();
+      contract<T, N, Q, 2, true>(phi, v, u, i, j, k); // u is now H^(1)
+      __syncthreads();
 
-    // second part
-    contract<T, N, Q, 0, true>(phi, w, v, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 1, true>(phi, v, w, i, j, k);
-    __syncthreads();
-    contract<T, N, Q, 2, true>(dphi, w, v, i, j, k); // v is now H^(2)
-    __syncthreads();
-    T output = v[ind_Q] + u[ind_Q]; // store H^(1) + H^(2) in register
+      // second part
+      contract<T, N, Q, 0, true>(phi, w, v, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 1, true>(phi, v, w, i, j, k);
+      __syncthreads();
+      contract<T, N, Q, 2, true>(dphi, w, v, i, j, k); // v is now H^(2)
+      __syncthreads();
+      output = v[ind_Q] + u[ind_Q]; // store H^(1) + H^(2) in register
+    }
 
     // store, as in _mass_operator
     if (is_node) {
@@ -326,7 +350,8 @@ void launch(dolfinx::CUDA::MatrixFreeKind kind, T* y, const T* x,
     }
 }
 
-// Pick the kernel for the number of quadrature points: GLL (P + 1) or Gauss (P + 2)
+// Pick the kernel for the number of quadrature points: GLL (P + 1) or Gauss (P + 2). The kernels
+// for P + 1 points are only valid for GLL, because they do not use phi.
 template <std::floating_point T, int P>
 void dispatch(dolfinx::CUDA::MatrixFreeKind kind, T* y, const T* x,
               const dolfinx::CUDA::MatrixFreeData<T>& data) {

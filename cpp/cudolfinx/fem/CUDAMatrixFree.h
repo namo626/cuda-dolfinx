@@ -25,11 +25,12 @@ template <std::floating_point T>
 struct MatrixFreeData {
   /// Polynomial degree
   int P;
-  /// Number of quadrature points per direction
+  /// Number of quadrature points per direction: P + 1 (GLL, the same as the nodes) or P + 2
   int Q;
   /// Number of cells to loop over (owned cells only)
   std::int32_t num_cells;
-  /// 1D basis values, Q x n, row-major: phi[k * n + a] is basis function a at point k
+  /// 1D basis values, Q x n, row-major: phi[k * n + a] is basis function a at point k.
+  /// Not used if Q = P + 1, where it is the identity.
   const T* phi;
   /// 1D basis derivatives, same layout as phi
   const T* dphi;
