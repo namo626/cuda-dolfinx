@@ -5,6 +5,7 @@
 // SPDX-License-Identifier:    LGPL-3.0-or-later
 
 #include "CUDAMatrixFree.h"
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <string>
@@ -31,6 +32,34 @@ __device__ __forceinline__ void atomic_add(double* address, double value) {
 #endif
 }
 
+// 1D matrix (Q x N, row-major), passed to the kernels by value and so held in constant memory, with
+// a pointer to a copy in global memory.
+//
+// The kernels are limited by the L1 load pipe, which constant memory does not use. But it is only
+// fast if all threads of a warp read the same entry. That holds in direction 0, where the matrix
+// index is i; in the others global memory is faster (4 to 19% in total on GH200, 2027-01).
+template <std::floating_point T, int N, int Q>
+struct Table {
+    T values[Q * N];
+    const T* global;
+
+    template <int Dir>
+    __device__ __forceinline__ T get(int index) const {
+        if constexpr (Dir == 0)
+            return values[index];
+        else
+            return global[index];
+    }
+};
+
+// Without __grid_constant__ the compiler may copy a Table argument to local memory, which is slow.
+// It needs sm_70, but all-major includes older architectures before CUDA 13.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#define CUDOLFINX_GRID_CONSTANT
+#else
+#define CUDOLFINX_GRID_CONSTANT __grid_constant__
+#endif
+
 // Contract one direction of a tensor with a 1D matrix (Q x N, row-major), where N = P + 1.
 //
 // With s the index in direction Dir (0, 1, 2 for i, j, k), the other two being fixed:
@@ -49,7 +78,8 @@ __device__ __forceinline__ void atomic_add(double* address, double value) {
 // This is the function to replace with a tensor-core (DMMA) version later, so keep it free of
 // anything specific to one operator. It does not synchronize: the caller does.
 template <std::floating_point T, int N, int Q, int Dir, bool Transpose>
-__device__ __forceinline__ void contract(const T* mat, const T* in, T* out, int i, int j, int k) {
+__device__ __forceinline__ void contract(const Table<T, N, Q>& mat, const T* in, T* out, int i,
+                                         int j, int k) {
     static_assert(0 <= Dir && Dir < 3);
     int ind = i*Q*Q + j*Q + k;
     const int r = Dir == 0 ? i : (Dir == 1 ? j : k);
@@ -81,7 +111,7 @@ __device__ __forceinline__ void contract(const T* mat, const T* in, T* out, int 
           } else {
             ind_x = s * Q * Q + j * Q + k;
           }
-          dot += mat[r*N + s] * in[ind_x];
+          dot += mat.template get<Dir>(r*N + s) * in[ind_x];
         }
         out[ind] = dot;
       }
@@ -110,21 +140,22 @@ __device__ __forceinline__ void contract(const T* mat, const T* in, T* out, int 
           } else {
             ind_x = s * Q * Q + j * Q + k;
           }
-          dot += mat[s*N + r] * in[ind_x];
+          dot += mat.template get<Dir>(s*N + r) * in[ind_x];
         }
         out[ind] = dot;
       }
     }
 }
 
-// Q = N means GLL points, which coincide with the nodes (see dispatch): phi is then the identity and
-// the kernels skip its contractions.
+// Q = N means GLL points, which coincide with the nodes (see dispatch): phi is then the identity
+// and the kernels skip its contractions.
 
 // Mass operator on one cell per block, with one thread per quadrature point.
 // D has one value per point: w |det J|.
 template <std::floating_point T, int P, int Q>
-__global__ void _mass_operator(T* y, const T* x, const T* phi, const T* D, const int* dofmap,
-                               const signed char* bc) {
+__global__ void _mass_operator(T* y, const T* x,
+                               const CUDOLFINX_GRID_CONSTANT Table<T, P + 1, Q> phi, const T* D,
+                               const int* dofmap, const signed char* bc) {
     constexpr int N = P + 1;
     static_assert(Q >= N);
 
@@ -192,8 +223,10 @@ __global__ void _mass_operator(T* y, const T* x, const T* phi, const T* D, const
 // D has six values per point, the upper triangle of G = w |det J| J^-1 J^-T, stored as
 // D[(6 * cell + comp) * Q^3 + point] with comp = 00, 01, 02, 11, 12, 22.
 template <std::floating_point T, int P, int Q>
-__global__ void _laplace_operator(T* y, const T* x, const T* phi, const T* dphi, const T* D,
-                                  const int* dofmap, const signed char* bc) {
+__global__ void _laplace_operator(T* y, const T* x,
+                                  const CUDOLFINX_GRID_CONSTANT Table<T, P + 1, Q> phi,
+                                  const CUDOLFINX_GRID_CONSTANT Table<T, P + 1, Q> dphi,
+                                  const T* D, const int* dofmap, const signed char* bc) {
     constexpr int N = P + 1;
     static_assert(Q >= N);
 
@@ -348,19 +381,25 @@ void launch(dolfinx::CUDA::MatrixFreeKind kind, T* y, const T* x,
     static_assert(Q * Q * Q <= 1024);
     const dim3 block(Q, Q, Q);
 
+    Table<T, P + 1, Q> phi, dphi;
+    std::copy_n(data.host_phi, Q * (P + 1), phi.values);
+    std::copy_n(data.host_dphi, Q * (P + 1), dphi.values);
+    phi.global = data.phi;
+    dphi.global = data.dphi;
+
     switch (kind) {
     case MatrixFreeKind::mass:
         if (!mass_implemented)
             throw std::runtime_error("The matrix-free mass kernel is not implemented yet.");
-        _mass_operator<T, P, Q><<<data.num_cells, block>>>(y, x, data.phi, data.D, data.dofmap,
+        _mass_operator<T, P, Q><<<data.num_cells, block>>>(y, x, phi, data.D, data.dofmap,
                                                            data.bc_markers);
         check_launch("_mass_operator");
         break;
     case MatrixFreeKind::laplace:
         if (!laplace_implemented)
             throw std::runtime_error("The matrix-free Laplace kernel is not implemented yet.");
-        _laplace_operator<T, P, Q><<<data.num_cells, block>>>(y, x, data.phi, data.dphi, data.D,
-                                                              data.dofmap, data.bc_markers);
+        _laplace_operator<T, P, Q><<<data.num_cells, block>>>(y, x, phi, dphi, data.D, data.dofmap,
+                                                              data.bc_markers);
         check_launch("_laplace_operator");
         break;
     }

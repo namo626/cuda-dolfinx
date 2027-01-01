@@ -28,6 +28,7 @@
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace dolfinx::fem
@@ -84,12 +85,14 @@ public:
     _num_cells = topology->index_map(topology->dim())->size_local();
 
     // Compute everything before allocating, so that nothing leaks if one of these throws
-    const auto [phi, dphi] = tabulate_1d(points);
+    auto [phi, dphi] = tabulate_1d(points);
     const std::vector<std::int32_t> dofmap = tensor_dofmap();
     const std::vector<T> D = quadrature_data(points, weights);
 
     copy_to_device(_dbasis, phi);
     copy_to_device(_dbasis_deriv, dphi);
+    _basis = std::move(phi);
+    _basis_deriv = std::move(dphi);
     copy_to_device(_ddofmap, dofmap);
     copy_to_device(_dD, D);
   }
@@ -147,6 +150,8 @@ public:
     data.num_cells = _num_cells;
     data.phi = reinterpret_cast<const T*>(_dbasis);
     data.dphi = reinterpret_cast<const T*>(_dbasis_deriv);
+    data.host_phi = _basis.data();
+    data.host_dphi = _basis_deriv.data();
     data.D = reinterpret_cast<const T*>(_dD);
     data.dofmap = reinterpret_cast<const std::int32_t*>(_ddofmap);
     data.bc_markers = _bc ? reinterpret_cast<const signed char*>(_bc->dof_markers()) : nullptr;
@@ -313,6 +318,10 @@ private:
   int _Q;
   // Number of owned cells
   std::int32_t _num_cells;
+
+  // Host copies of the 1D tables (see CUDA::MatrixFreeData)
+  std::vector<T> _basis;
+  std::vector<T> _basis_deriv;
 
   // Device-side kernel input (see CUDA::MatrixFreeData)
   CUdeviceptr _dbasis = 0;

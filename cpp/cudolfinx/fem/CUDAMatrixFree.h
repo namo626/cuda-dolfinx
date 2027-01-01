@@ -17,7 +17,8 @@ enum class MatrixFreeKind {
   laplace    ///< (grad u, grad v)
 };
 
-/// Device-side input of the matrix-free kernels. All pointers are device pointers.
+/// Input of the matrix-free kernels. All pointers are device pointers, except host_phi and
+/// host_dphi.
 ///
 /// Tensor indices are flattened with the first reference direction slowest: DOF (a, b, c) is
 /// a * n * n + b * n + c with n = P + 1, and quadrature point (i, j, k) is i * Q * Q + j * Q + k.
@@ -34,6 +35,9 @@ struct MatrixFreeData {
   const T* phi;
   /// 1D basis derivatives, same layout as phi
   const T* dphi;
+  /// Copies of phi and dphi on the host, passed to the kernels by value
+  const T* host_phi;
+  const T* host_dphi;
   /// Quadrature-point data, num_cells x ncomp x Q^3 (ncomp is 1 for mass and 6 for Laplace)
   const T* D;
   /// DOF map in tensor order, num_cells x n^3
