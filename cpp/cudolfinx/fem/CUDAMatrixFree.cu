@@ -15,6 +15,22 @@ namespace {
 constexpr bool mass_implemented = true;
 constexpr bool laplace_implemented = true;
 
+// Atomic *address += value. atomicAdd for doubles needs sm_60, but all-major includes sm_50 before
+// CUDA 13, so use compare-and-swap there.
+__device__ __forceinline__ void atomic_add(double* address, double value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+    auto* bits = reinterpret_cast<unsigned long long*>(address);
+    unsigned long long expected = *bits;
+    unsigned long long found;
+    while ((found = atomicCAS(bits, expected,
+                              static_cast<unsigned long long>(__double_as_longlong(
+                                  __longlong_as_double(expected) + value)))) != expected)
+        expected = found;
+#else
+    atomicAdd(address, value);
+#endif
+}
+
 // Contract one direction of a tensor with a 1D matrix (Q x N, row-major), where N = P + 1.
 //
 // With s the index in direction Dir (0, 1, 2 for i, j, k), the other two being fixed:
@@ -162,10 +178,10 @@ __global__ void _mass_operator(T* y, const T* x, const T* phi, const T* D, const
 
     if (is_node) {
         if (!bc) {
-           atomicAdd(&y[dof], v[ind_Q]); 
+           atomic_add(&y[dof], v[ind_Q]); 
         } else {
             if (!bc[dof]) {
-                atomicAdd(&y[dof], v[ind_Q]);
+                atomic_add(&y[dof], v[ind_Q]);
             }
         }
     }
@@ -299,10 +315,10 @@ __global__ void _laplace_operator(T* y, const T* x, const T* phi, const T* dphi,
     // store, as in _mass_operator
     if (is_node) {
         if (!bc) {
-           atomicAdd(&y[dof], output); 
+           atomic_add(&y[dof], output); 
         } else {
             if (!bc[dof]) {
-                atomicAdd(&y[dof], output);
+                atomic_add(&y[dof], output);
             }
         }
     }
